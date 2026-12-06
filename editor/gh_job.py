@@ -294,7 +294,24 @@ def main():
             post(cb, {'status': 'failed', 'error': str(ex)})
             sys.exit(1)
         hook = hook_from(p.get('title') or '')
-        r = subprocess.run([sys.executable, os.path.join(HERE, 'render_edit.py'), '--source', src, '--start', '0', '--end', str(e - s),
+        extra = []
+        # v193: campaign logo watermark (required by some campaigns, e.g. Aspire). Downloaded only from known asset hosts; a logo that
+        # can't be fetched fails the job instead of posting a clip the campaign would reject.
+        lu = str(p.get('logo_url') or '').strip()
+        if lu:
+            if not re.match(r'^https://(crusercontent\.com|raw\.githubusercontent\.com|github\.com)/', lu):
+                post(cb, {'status': 'failed', 'error': 'Campaign logo URL is not from an allowed host'}); sys.exit(1)
+            try:
+                import urllib.request
+                lp = os.path.join(work, 'campaign_logo' + os.path.splitext(lu.split('?')[0])[1][:6])
+                with urllib.request.urlopen(urllib.request.Request(lu, headers={'User-Agent': 'clipfarm-editor'}), timeout=60) as resp, open(lp, 'wb') as fh:
+                    fh.write(resp.read(5_000_000))
+                extra += ['--logo', lp]
+            except Exception as ex:
+                post(cb, {'status': 'failed', 'error': f'Campaign logo could not be downloaded: {ex}'[:300]}); sys.exit(1)
+        if p.get('allow_non_gta') in (True, 'true', '1', 1):
+            extra.append('--allow-non-gta')  # an approved non-GTA campaign source (n8n sends this only for verified locked campaign VODs)
+        r = subprocess.run([sys.executable, os.path.join(HERE, 'render_edit.py'), '--source', src, '--start', '0', '--end', str(e - s)] + extra + [
                             '--hook', hook, '--title', ' '.join(x for x in (p.get('title', ''), str(p.get('context', ''))[:200]) if x), '--clip-id', cid, '--out', work,
                             '--style', 'X', '--words-out', os.path.join(work, 'words.json')], text=True)  # v175: ONE Hype FX edit per clip  # context = campaign + source title, so the GTA 6 check sees the footage source
         rp = os.path.join(work, f'{cid}.report.json')
