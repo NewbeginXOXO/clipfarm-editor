@@ -282,11 +282,49 @@ STYLES = {
 }
 
 
-def render(seg, cam, sw, sh_, hook_png, caps, clean, final, style='A', fx=None):
-    fc = base_filter(cam, sw, sh_, style, fx)
+# v193 (Newbegin, Dec 6 2026): campaign logo watermark. Only for campaigns that REQUIRE their logo on screen (e.g. Aspire with Emma Grede).
+# The logo is part of the base picture (in clean.mp4 too), so the text verifier never mistakes it for text. Top-left of CENTER,
+# clear of every platform's buttons, the hook band and the captions.
+LOGO_W, LOGO_X, LOGO_Y = 250, 36, 412
+
+
+def logo_png(src, out):
+    from PIL import ImageFilter
+    im = Image.open(src).convert('RGBA')
+    bb = im.getbbox()
+    if bb:
+        im = im.crop(bb)
+    h = max(8, int(im.height * LOGO_W / im.width))
+    im = im.resize((LOGO_W, h), Image.LANCZOS)
+    # Logo kits often ship a translucent black 'on white' mark (e.g. Aspire: black at 40%), unreadable on video. Use the logo's own
+    # shape as a solid white mark with a thin dark edge so it reads on any footage.
+    shape = im.split()[3]
+    mx = max(shape.getextrema()[1], 1)
+    shape = shape.point(lambda v: min(255, int(v * 255 / mx)))
+    im = Image.new('RGBA', im.size, (255, 255, 255, 0)); im.putalpha(shape)
+    pad = 14
+    canvas = Image.new('RGBA', (LOGO_W + pad * 2, h + pad * 2), (0, 0, 0, 0))
+    shadow = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
+    a = im.split()[3].filter(ImageFilter.MaxFilter(5))  # dark halo so the logo stays clearly visible on bright or busy footage
+    shadow.paste((0, 0, 0, 210), (pad, pad), a)
+    canvas = Image.alpha_composite(canvas, shadow.filter(ImageFilter.GaussianBlur(1)))
+    canvas.alpha_composite(im, (pad, pad))
+    canvas.save(out)
+    return out
+
+
+def with_logo(fc, has_logo):
+    if not has_logo:
+        return fc
+    i = fc.rfind('[base]')
+    return fc[:i] + '[base0]' + fc[i + 6:] + f";[1:v]format=rgba[lg];[base0][lg]overlay=x={LOGO_X - 14}:y={LOGO_Y - 14}:shortest=1[base]"
+
+
+def render(seg, cam, sw, sh_, hook_png, caps, clean, final, style='A', fx=None, logo=None):
+    fc = with_logo(base_filter(cam, sw, sh_, style, fx), bool(logo))
     enc = ['-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-r', str(L.FPS), '-c:a', 'aac', '-b:a', '160k', '-ar', '48000']
     # clean = identical edit with no text (verifier diffs against it); near-lossless so only our text differs
-    sh(['ffmpeg', '-y', '-v', 'error', '-i', seg, '-filter_complex', fc, '-map', '[base]', '-map', '0:a', '-c:v', 'libx264', '-qp', '0', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-r', str(L.FPS), '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', clean])
+    sh(['ffmpeg', '-y', '-v', 'error', '-i', seg] + (['-loop', '1', '-i', logo] if logo else []) + ['-filter_complex', fc, '-map', '[base]', '-map', '0:a', '-c:v', 'libx264', '-qp', '0', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-r', str(L.FPS), '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', clean])
     ins, chain, last = ['-i', clean, '-loop', '1', '-i', hook_png], [f"[0:v][1:v]overlay=0:0:shortest=1[v1]"], 'v1'
     for i, c in enumerate(caps):
         ins += ['-loop', '1', '-i', c['png']]
@@ -302,6 +340,7 @@ def main():
     ap.add_argument('--facecam'); ap.add_argument('--transcript'); ap.add_argument('--whisper-model', default='small.en')
     ap.add_argument('--title', default=''); ap.add_argument('--max-revisions', type=int, default=4); ap.add_argument('--allow-non-gta', action='store_true')
     ap.add_argument('--style', default='A', choices=sorted(STYLES)); ap.add_argument('--words-out')
+    ap.add_argument('--logo', help='campaign logo image (PNG/WebP with transparency) to watermark every frame')
     a = ap.parse_args()
     ST = STYLES[a.style]
     os.makedirs(a.out, exist_ok=True)
@@ -340,6 +379,12 @@ def main():
         log('hype fx: punch-ins at', fx['peaks'] or 'none (flat audio)', '| shake + flash at', fx['peaks'][:2] or 'none')
     hook_px, cap_px, max_words = L.HOOK_FONT_PX, ST['cap_px'], ST['cap_words']
     final, clean = os.path.join(a.out, f'{a.clip_id}.mp4'), os.path.join(work, 'clean.mp4')
+    logo = None
+    if a.logo:
+        try:
+            logo = logo_png(a.logo, os.path.join(work, 'logo.png')); log('campaign logo watermark on (top-left of the picture)')
+        except Exception as ex:
+            log('REJECTED: campaign requires its logo but it could not be read:', ex); sys.exit(2)
     report = None
     for attempt in range(1, a.max_revisions + 2):
         # v108: no paid-partnership badge (no ad partnership). With no badge the hook uses the whole 220-380 band.
@@ -363,7 +408,7 @@ def main():
         plan = {'clip_id': a.clip_id, 'hook': {'text': a.hook.upper(), 'lines': hf['lines'], 'px': hf['px'], 'boxes': hook_boxes},
                 'captions': [{k: c[k] for k in ('text', 'start', 'end', 'word_start', 'lines', 'px', 'boxes')} for c in caps], 'facecam': cam, 'attempt': attempt, 'style': ST['name'], **({'disclosure': badge} if badge else {})}
         json.dump(plan, open(os.path.join(work, 'plan.json'), 'w'), indent=1)
-        render(seg, cam, sw, sh_, hook_png, caps, clean, final, a.style, fx)
+        render(seg, cam, sw, sh_, hook_png, caps, clean, final, a.style, fx, logo)
         report = verify(final, clean, plan)
         report['attempt'] = attempt
         log(f'attempt {attempt}:', 'PASS' if report['pass'] else 'FAIL ' + '; '.join(report['issues']))
